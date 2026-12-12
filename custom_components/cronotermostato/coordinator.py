@@ -129,6 +129,7 @@ class CronotermostatoZoneManager:
         self.last_action_message: str = "In attesa del primo avvio"
 
         self._listeners: list[Callable[[], None]] = []
+        self._pending_climates: dict[str, tuple[str, str]] = {}
         self._unsub_timer: CALLBACK_TYPE | None = None
         self._unsub_scenes: CALLBACK_TYPE | None = None
         self._unsub_season: CALLBACK_TYPE | None = None
@@ -384,8 +385,32 @@ class CronotermostatoZoneManager:
                 await self.async_apply_slot(slot_num)
                 break
 
+    def _is_climate_available(self, entity_id: str) -> bool:
+        """Restituisce True se l'entità climate esiste ed è disponibile."""
+        state = self.hass.states.get(entity_id)
+        return state is not None and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+
     async def _async_climates_changed(self, event: Event[EventStateChangedData]) -> None:
-        """Notifica i componenti quando un'entità climate si aggiorna o diventa disponibile."""
+        """Notifica i componenti e applica eventuali preset pendenti quando un climate diventa disponibile."""
+        entity_id = event.data.get("entity_id")
+        new_state = event.data.get("new_state")
+
+        if (
+            entity_id
+            and new_state is not None
+            and new_state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+            and self._pending_climates
+            and self.hass.services.has_service("climate", "set_preset_mode")
+        ):
+            ready_by_action: dict[tuple[str, str], list[str]] = {}
+            for pending_id in list(self._pending_climates):
+                if pending_id == entity_id or self._is_climate_available(pending_id):
+                    preset_reason = self._pending_climates.pop(pending_id)
+                    ready_by_action.setdefault(preset_reason, []).append(pending_id)
+
+            for (preset, reason), ready_ids in ready_by_action.items():
+                await self.async_apply_preset(preset, reason, target_entities=ready_ids)
+
         self._notify_listeners()
 
     async def _async_season_changed(self, event: Event[EventStateChangedData]) -> None:
@@ -409,33 +434,11 @@ class CronotermostatoZoneManager:
         # 1. Reset di sicurezza: tutti i termostati della zona vengono posti a building_protection
         all_climates = list(dict.fromkeys(self.climate_entities + self.secondary_climate_entities))
         if all_climates:
-            try:
-                _LOGGER.info(
-                    "Zona '%s': Cambio stagione -> Reset di tutti i termostati su '%s': %s",
-                    self.zone_name,
-                    PRESET_BUILDING_PROTECTION,
-                    all_climates,
-                )
-                await self.hass.services.async_call(
-                    "climate",
-                    "set_preset_mode",
-                    {
-                        "entity_id": all_climates,
-                        "preset_mode": PRESET_BUILDING_PROTECTION,
-                    },
-                    blocking=True,
-                )
-                self.last_applied_time = dt_util.now()
-                self.last_applied_preset = PRESET_BUILDING_PROTECTION
-                self.last_action_message = (
-                    f"Cambio stagione ({current_season}): reset su '{PRESET_BUILDING_PROTECTION}'"
-                )
-            except Exception as err:
-                _LOGGER.error(
-                    "Zona '%s': Errore reset building_protection durante cambio stagione: %s",
-                    self.zone_name,
-                    err,
-                )
+            await self.async_apply_preset(
+                PRESET_BUILDING_PROTECTION,
+                f"Cambio stagione ({current_season})",
+                target_entities=all_climates,
+            )
 
         # Breve pausa (1 secondo) per consentire al bus KNX e agli attuatori di recepire il reset
         await asyncio.sleep(1)
@@ -583,12 +586,62 @@ class CronotermostatoZoneManager:
             self._notify_listeners()
         return success
 
-    async def async_apply_preset(self, preset: str, reason: str) -> bool:
-        """Invia un preset ai termostati della zona e aggiorna la diagnostica."""
-        targets = self.get_target_climates()
+    async def async_apply_preset(
+        self,
+        preset: str,
+        reason: str,
+        target_entities: list[str] | None = None,
+    ) -> bool:
+        """Invia un preset ai termostati disponibili della zona e accoda quelli non ancora pronti."""
+        targets = (
+            list(dict.fromkeys(target_entities))
+            if target_entities is not None
+            else self.get_target_climates()
+        )
         if not targets:
             self.last_action_message = "Nessun termostato configurato"
             _LOGGER.warning("Zona '%s': %s", self.zone_name, self.last_action_message)
+            self._notify_listeners()
+            return False
+
+        if not self.hass.services.has_service("climate", "set_preset_mode"):
+            for entity_id in targets:
+                self._pending_climates[entity_id] = (preset, reason)
+            self.last_action_message = (
+                f"{reason}: servizio climate non ancora pronto (in attesa di {len(targets)} termostati)"
+            )
+            _LOGGER.debug(
+                "Zona '%s': Servizio climate.set_preset_mode non ancora disponibile; "
+                "accodati %d termostati per '%s'",
+                self.zone_name,
+                len(targets),
+                preset,
+            )
+            self._notify_listeners()
+            return False
+
+        available_targets: list[str] = []
+        unavailable_targets: list[str] = []
+        for entity_id in targets:
+            if self._is_climate_available(entity_id):
+                available_targets.append(entity_id)
+                self._pending_climates.pop(entity_id, None)
+            else:
+                unavailable_targets.append(entity_id)
+                self._pending_climates[entity_id] = (preset, reason)
+
+        if not available_targets:
+            self.last_action_message = (
+                f"{reason}: {len(unavailable_targets)} termostati non disponibili, sincronizzazione in attesa"
+            )
+            _LOGGER.info(
+                "Zona '%s': %d termostati non disponibili per '%s' (%s); "
+                "verranno aggiornati automaticamente al ripristino",
+                self.zone_name,
+                len(unavailable_targets),
+                preset,
+                reason,
+            )
             self._notify_listeners()
             return False
 
@@ -597,7 +650,7 @@ class CronotermostatoZoneManager:
                 "Zona '%s': Impostazione preset '%s' su %s per '%s' (Stagione: %s)",
                 self.zone_name,
                 preset,
-                targets,
+                available_targets,
                 reason,
                 "Inverno" if self.is_winter() else "Estate",
             )
@@ -605,15 +658,20 @@ class CronotermostatoZoneManager:
                 "climate",
                 "set_preset_mode",
                 {
-                    "entity_id": targets,
+                    "entity_id": available_targets,
                     "preset_mode": preset,
                 },
                 blocking=True,
             )
             self.last_applied_time = dt_util.now()
             self.last_applied_preset = preset
+            pending_suffix = (
+                f" (in attesa di {len(unavailable_targets)} non disponibili)"
+                if unavailable_targets
+                else ""
+            )
             self.last_action_message = (
-                f"{reason}: impostato '{preset}' alle {dt_util.now().strftime('%H:%M:%S')}"
+                f"{reason}: impostato '{preset}' alle {dt_util.now().strftime('%H:%M:%S')}{pending_suffix}"
             )
             self._notify_listeners()
             return True
