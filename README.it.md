@@ -160,3 +160,9 @@ data:
 ## 📄 Licenza
 
 Rilasciato sotto licenza [GNU General Public License v3.0](LICENSE).
+
+---
+
+## 🙏 Crediti
+
+Questo progetto è stato creato con il supporto di **Antigravity** (Google DeepMind).

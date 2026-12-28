@@ -100,3 +100,9 @@ Setting up and modifying zones is done entirely through the Home Assistant UI (*
 ## 📄 License
 
 Released under [GNU General Public License v3.0](LICENSE).
+
+---
+
+## 🙏 Credits
+
+This project was created with the support of **Antigravity** (Google DeepMind).
